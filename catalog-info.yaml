@@ -1,0 +1,16 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: pythonasia2026
+  description: pythonasia2026
+  annotations:
+    github.com/project-slug: the-training-arc/pythonasia2026
+    backstage.io/techdocs-ref: dir:.
+    backstage.io/kubernetes-id: pythonasia2026
+  tags:
+    - python
+    - fastapi
+spec:
+  type: service
+  lifecycle: experimental
+  owner: user:default/guest

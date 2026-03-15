@@ -1,0 +1,149 @@
+name: Push Dev Image And Sync GitOps
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-and-sync:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}"
+      AWS_REGION: "${{ vars.AWS_REGION }}"
+      ECR_REPOSITORY: "${{ vars.ECR_REPOSITORY }}"
+      INFRA_REPO: "${{ vars.INFRA_REPO }}"
+      SERVICE_NAME: pythonasia2026
+      TARGET_FILE: gitops/apps/pythonasia2026/overlays/dev/patches/image-patch.yaml
+      INFRA_BRANCH: automation/pythonasia2026-dev-image
+      PR_TITLE: "chore: update pythonasia2026 dev image"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set Up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set Up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve Runtime Values
+        id: runtime
+        run: |
+          set -euo pipefail
+
+          account_id="${AWS_ROLE_ARN#arn:aws:iam::}"
+          account_id="${account_id%%:*}"
+          registry="${account_id}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          image_uri="${registry}/${ECR_REPOSITORY}:${SERVICE_NAME}-${GITHUB_SHA}"
+          infra_owner="${INFRA_REPO%%/*}"
+
+          {
+            echo "account_id=${account_id}"
+            echo "registry=${registry}"
+            echo "image_uri=${image_uri}"
+            echo "infra_owner=${infra_owner}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: "${{ vars.AWS_ROLE_ARN }}"
+          aws-region: "${{ vars.AWS_REGION }}"
+
+      - name: Login To Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build And Push Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: "${{ steps.runtime.outputs.image_uri }}"
+
+      - name: Create GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: "${{ vars.INFRA_PR_APP_ID }}"
+          private-key: "${{ secrets.INFRA_PR_APP_PRIVATE_KEY }}"
+          owner: "${{ steps.runtime.outputs.infra_owner }}"
+
+      - name: Sync GitOps Image Patch
+        env:
+          GH_TOKEN: "${{ steps.app-token.outputs.token }}"
+          IMAGE_URI: "${{ steps.runtime.outputs.image_uri }}"
+        run: |
+          set -euo pipefail
+
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${INFRA_REPO}.git" infra
+
+          target_file_abs="infra/${TARGET_FILE}"
+          if [ ! -f "${target_file_abs}" ]; then
+            echo "Bootstrap GitOps patch file not found at ${TARGET_FILE}; skipping sync."
+            exit 0
+          fi
+
+          TARGET_FILE_ABS="${target_file_abs}" IMAGE_URI="${IMAGE_URI}" python - <<'PY'
+          from pathlib import Path
+          import os
+
+          target = Path(os.environ["TARGET_FILE_ABS"])
+          image_uri = os.environ["IMAGE_URI"]
+          content = target.read_text()
+          lines = content.splitlines()
+
+          for index, line in enumerate(lines):
+              if line.lstrip().startswith("image:"):
+                  indent = line[: len(line) - len(line.lstrip())]
+                  lines[index] = f"{indent}image: {image_uri}"
+                  break
+          else:
+              raise SystemExit("image field not found in image patch")
+
+          target.write_text("\n".join(lines) + "\n")
+          PY
+
+          cd infra
+
+          if git diff --quiet -- "${TARGET_FILE}"; then
+            echo "GitOps repo already references ${IMAGE_URI}; nothing to update."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${INFRA_BRANCH}"
+          git add "${TARGET_FILE}"
+          git commit -m "chore: update ${SERVICE_NAME} dev image"
+          git push --force-with-lease origin "${INFRA_BRANCH}"
+
+          pr_body="$(cat <<EOF
+          Automated update for \`${SERVICE_NAME}\` dev deployment.
+
+          Image: \`${IMAGE_URI}\`
+          Source commit: \`${GITHUB_SHA}\`
+          EOF
+          )"
+
+          existing_pr="$(gh pr list --repo "${INFRA_REPO}" --head "${INFRA_BRANCH}" --json number --jq '.[0].number')"
+          if [ -n "${existing_pr}" ]; then
+            gh pr edit "${existing_pr}" \
+              --repo "${INFRA_REPO}" \
+              --title "${PR_TITLE}" \
+              --body "${pr_body}"
+            exit 0
+          fi
+
+          gh pr create \
+            --repo "${INFRA_REPO}" \
+            --head "${INFRA_BRANCH}" \
+            --base main \
+            --title "${PR_TITLE}" \
+            --body "${pr_body}"
